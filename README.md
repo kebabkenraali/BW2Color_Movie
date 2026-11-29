@@ -10,8 +10,8 @@ DirectX 12 graphics card (NVIDIA, AMD, Intel) and falls back to the CPU. Everyth
 
 - **Colorize** a whole film in one go. The recommended pipeline colorizes, checks every frame and repairs
   what went wrong: grey frames and uncoloured patches are refilled, sudden colour jumps are smoothed.
-- **Own fine-tuned model `ddcolor_suomi`** (DDColor fine-tuned on freely licensed 1950s–80s colour material,
-  see [MODEL_CARD.md](MODEL_CARD.md)) with **film styles**:
+- **Own fine-tuned model `ddcolor_suomi`** (DDColor fine-tuned on mixed-source colour material; see
+  [MODEL_CARD.md](MODEL_CARD.md) for lineage and release status) with **film styles**:
   | Model name | Look |
   |---|---|
   | `ddcolor_suomi` | automatic – a mix of all styles |
@@ -19,6 +19,8 @@ DirectX 12 graphics card (NVIDIA, AMD, Intel) and falls back to the CPU. Everyth
   | `ddcolor_suomi_eastmancolor` | 1960s–70s film stock |
   | `ddcolor_suomi_kodachrome` | bright, crisp amateur film |
   | `ddcolor_suomi_moderni` | modern, 21st-century colours |
+- **Kebabkenraali** is an optional DINOv2 ViT-S/14 colorizer. It is listed when its ONNX export is installed at
+  `models/kebabkenraali/kebabkenraali.onnx`; the export and loader preserve its own grayscale-L input scaling.
 - **Faded film was corrected in the training data**, so the model learns the colours as they were shot,
   not the magenta cast of 50-year-old prints.
 - **Uncoloured-area detector** – a small own model that finds faces, people or objects left grey in an
@@ -102,9 +104,10 @@ The program's internal identifiers and comments are in Finnish; the user interfa
 
 ## Licences
 
-- BW2Color Movie's own code: MIT – see [LICENSE](LICENSE).
-- `ddcolor_suomi` model: Apache-2.0 (derivative of DDColor) – see [MODEL_CARD.md](MODEL_CARD.md); training data
-  sources and credits in [TRAINING_DATA.txt](TRAINING_DATA.txt).
+- BW2Color Movie's own code: Apache-2.0 – see [LICENSE](LICENSE).
+- `ddcolor_suomi` is derived from Apache-2.0 DDColor, but the complete training-data terms and downstream
+  weight redistribution rights have not been verified. Do not publish a new release containing these weights
+  until the source-lineage audit is complete; see [MODEL_CARD.md](MODEL_CARD.md) and [TRAINING_DATA.txt](TRAINING_DATA.txt).
 - All components and their licences: [LICENSES.txt](LICENSES.txt). FFmpeg (GPL-3.0) is downloaded separately
   by the user and run as a separate program; it is not part of the release.
 
@@ -114,4 +117,4 @@ DDColor (Kang et al., piddnad/DDColor), DINOv2 (Meta AI), ONNX Runtime, egui,
 FFmpeg, the archives that publish their collections openly – Finna.fi and the Finnish museums,
 Prelinger Archives, Internet Archive, Wikimedia Commons and the US National Archives (FedFlix).
 
-Built with [Claude Code](https://claude.com/claude-code) by Anthropic.
+Built with [Claude Code](https://claude.com/claude-code) by Anthropic and the OpenCode AI assistant (Hy4 flash Free).

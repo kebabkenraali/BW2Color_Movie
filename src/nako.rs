@@ -31,7 +31,10 @@ fn oma_palvelin() -> &'static Mutex<Option<Child>> {
 }
 
 fn agentti(aikaraja: u64) -> ureq::Agent {
-    ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(aikaraja))).build())
+    ureq::Agent::new_with_config(ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(aikaraja)))
+        .http_status_as_error(false)
+        .build())
 }
 
 pub fn ollama_exe() -> Option<PathBuf> {
@@ -154,7 +157,7 @@ fn kysy(malli: &str, ohje: &str, kuvat: Vec<String>, skeema: Value) -> Result<Va
     varmista_palvelin()?;
     let pyynto = json!({
         "model": malli, "stream": false, "think": false, "format": skeema,
-        "options": {"temperature": 0.1},
+        "options": {"temperature": 0.1, "num_ctx": 8192},
         "messages": [{"role": "user", "content": ohje, "images": kuvat}],
     });
     // yksi uusi yritys: esim. HTTP 500, kun malli ei heti mahdu näytönohjaimen muistiin
@@ -163,7 +166,14 @@ fn kysy(malli: &str, ohje: &str, kuvat: Vec<String>, skeema: Value) -> Result<Va
         std::thread::sleep(Duration::from_secs(3));
         vastaus = agentti(600).post(&format!("{OSOITE}/api/chat")).send_json(&pyynto);
     }
-    let v: Value = vastaus.map_err(|e| anyhow!("Ollama request failed ({malli}): {e}"))?.body_mut().read_json()?;
+    let mut vastaus = vastaus.map_err(|e| anyhow!("Ollama request failed ({malli}): {e}"))?;
+    let status = vastaus.status();
+    if status != 200 {
+        let runko = vastaus.into_body().read_to_string().unwrap_or_default();
+        bail!("Ollama HTTP {status} ({malli}): {}", runko.chars().take(400).collect::<String>());
+    }
+    let v: Value = vastaus.body_mut().read_json()
+        .map_err(|e| anyhow!("Ollama response parse failed ({malli}): {e}"))?;
     let sisalto = v["message"]["content"].as_str().unwrap_or_default().trim().to_string();
     if sisalto.is_empty() {
         bail!("Model {malli} returned an empty answer – try another vision model (default {OLETUSMALLI}).");
@@ -183,6 +193,15 @@ pub struct Suositus {
     pub aika_s: f32,
     /// kohtauksen tyyppi suomeksi (vain kohtausanalyysissa)
     pub kohtaus: String,
+    /// Automaattinen HSV-säätö (hue° / saturation× / brightness×), jos malli ehdotti.
+    pub hsv: Option<(f32, f32, f32)>,
+}
+
+impl Default for Suositus {
+    fn default() -> Self {
+        Suositus { paras: String::new(), toinen: String::new(), perustelu: String::new(),
+                   malli: String::new(), aika_s: 0.0, kohtaus: String::new(), hsv: None }
+    }
 }
 
 pub const KOHTAUSTYYPIT: [(&str, &str); 6] = [
@@ -253,14 +272,27 @@ pub fn suosittele_kohtaus(malli: &str, ehdotukset: &[(String, String, Bgr)], koh
     }
     let t0 = Instant::now();
     let kirjaimet: Vec<String> = ehdotukset.iter().map(|e| e.0.clone()).collect();
-    let luettelo: Vec<String> = ehdotukset.iter().enumerate().map(|(i, e)| format!("Image {} = {} ({})", i + 1, e.0, e.1)).collect();
+    // Yksinkertainen luettelo: vain kirjain + siisti nimi. Erikoismerkit (sulkeet, +)
+    // voivat rikkoa qwen2.5vl:n JSON-generoinnin → 400.
+    let luettelo: Vec<String> = ehdotukset.iter().map(|e| {
+        let nimi = e.1.split(" (").next().unwrap_or(&e.1)
+            .replace(['(', ')', '+', ':', '/'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("Image {} = {}", e.0, nimi)
+    }).collect();
     let ohje = format!(
         "You are an expert film colorist. The {} images are colorization candidates of the SAME black-and-white \
          film frame (Finnish feature film, around the 1970s). {}.\n\
-         Pick the candidate that looks most natural and historically plausible. Judge: realistic skin tones (no grey, \
-         blue, green or orange skin), no color bleeding across object edges, no strong unnatural color cast, plausible \
-         clothing / background / vehicle colors, enough color but not oversaturated. \
-         Answer in JSON: best = letter, second = letter, reason = one short sentence in English.",
+         Pick the candidate with the best skin tones and overall colour quality. Judge first: realistic skin tones (no grey, \
+         blue, green or orange skin), no color bleeding across object edges, no strong unnatural color cast, enough color \
+         but not oversaturated. Historical plausibility (1970s clothing, vehicle and background colours) is a secondary \
+         criterion: prefer a candidate with better skin and colour even if its period colours are less plausible. Choose \
+         the most historically plausible candidate only when it is clearly the best image overall, meaning the others show \
+         visible colour faults. \
+         Also suggest a fine adjustment for the WINNER: hue_deg = small hue rotation in degrees (-30..30, 0 if correct), \
+         sat_mul = saturation multiplier (0.8..1.4, 1.0 if correct), bright_mul = brightness multiplier (0.85..1.15, 1.0 if correct). \
+         Keep all three at neutral unless there is a clear problem. \
+         Answer in JSON: best = letter, second = letter, reason = one short sentence in English, \
+         hue_deg, sat_mul, bright_mul = numbers.",
         ehdotukset.len(), luettelo.join("; "));
     let kuvat = ehdotukset.iter().map(|e| kuva_b64(&e.2, 448)).collect::<Result<Vec<_>>>()?;
     let mut ominaisuudet = serde_json::Map::new();
@@ -276,6 +308,10 @@ pub fn suosittele_kohtaus(malli: &str, ehdotukset: &[(String, String, Bgr)], koh
     ominaisuudet.insert("best".into(), json!({"type": "string", "enum": kirjaimet}));
     ominaisuudet.insert("second".into(), json!({"type": "string", "enum": kirjaimet}));
     ominaisuudet.insert("reason".into(), json!({"type": "string"}));
+    // Automaattinen HSV-säätö: malli arvioi sävyn kierron, kylläisyyden ja kirkkauden.
+    ominaisuudet.insert("hue_deg".into(), json!({"type": "number", "minimum": -30, "maximum": 30}));
+    ominaisuudet.insert("sat_mul".into(), json!({"type": "number", "minimum": 0.8, "maximum": 1.4}));
+    ominaisuudet.insert("bright_mul".into(), json!({"type": "number", "minimum": 0.85, "maximum": 1.15}));
     pakolliset.extend(["best", "second", "reason"]);
     let skeema = json!({"type": "object", "properties": ominaisuudet, "required": pakolliset});
     let v = kysy(malli, &ohje, kuvat, skeema)?;
@@ -290,6 +326,14 @@ pub fn suosittele_kohtaus(malli: &str, ehdotukset: &[(String, String, Bgr)], koh
         malli: malli.to_string(),
         aika_s: t0.elapsed().as_secs_f32(),
         kohtaus: v["scene"].as_str().and_then(|s| KOHTAUSTYYPIT.iter().find(|t| t.0 == s)).map(|t| t.1.to_string()).unwrap_or_default(),
+        hsv: {
+            let h = v["hue_deg"].as_f64().unwrap_or(0.0) as f32;
+            let s = v["sat_mul"].as_f64().unwrap_or(1.0) as f32;
+            let b = v["bright_mul"].as_f64().unwrap_or(1.0) as f32;
+            if (h.abs() > 0.5) || ((s - 1.0).abs() > 0.01) || ((b - 1.0).abs() > 0.01) {
+                Some((h.clamp(-30.0, 30.0), s.clamp(0.8, 1.4), b.clamp(0.85, 1.15)))
+            } else { None }
+        },
     })
 }
 
@@ -317,6 +361,11 @@ pub struct Havainto {
     pub kuvaus: String,
     pub kroma: f32,
     pub harmaa_osuus: f32,
+    /// Ihon paikallinen värihajonta ja kylmien ihopikselien osuus
+    pub iho_hajonta: f32,
+    pub iho_vihrea_osuus: f32,
+    pub kylma_vuoto_osuus: f32,
+    pub pimea: bool,
     pub kuva: String,
 }
 
@@ -334,6 +383,18 @@ struct Mittarit {
     b_ka: f32,
     /// koko kuvan voimakas epäluonnollinen sävy (violetti, vihreä, sininen)
     savy: bool,
+    /// Paikallinen ihonvärin poikkeama: ihomaskin sisällä olevien a/b-arvojen
+    /// keskihajonta. Globaaali keskiarvo ei näe paikallista vihreää läikkää.
+    iho_hajonta: f32,
+    ///_IHOn vihreä/sininen poikkeama: kuinka monta ihopikseliä on selvästi
+    /// kylmempiä (a < -5 tai b < -8) kuin ihon odotettu lämmin sävy.
+    iho_vihrea_osuus: f32,
+    /// Kuva on niin pimeä ettei väritystä voi arvioida (kroma 0).
+    pimea: bool,
+    /// Vihreä/sininen väri vuotaa mihin tahansa valoisaan alueeseen
+    /// (hiukset, vaatteet, tausta). Ihomaski ei välttämättä peitä sitä,
+    /// kuten Uunon tapauksessa (vihreä juova hiuksissa).
+    kylma_vuoto_osuus: f32,
 }
 
 /// Mitatut arvot: keskikroma, kylläisimmät värit, harmaan osuus ja värittämättömät läikät.
@@ -359,6 +420,59 @@ fn mittarit(k: &Bgr) -> Mittarit {
     lajit.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p99 = lajit.get(lajit.len() * 99 / 100).copied().unwrap_or(0.0);
     let kroma_ka = if n > 0 { (s / n as f64) as f32 } else { 0.0 };
+
+    // ---- Paikallinen ihonvärin tarkistus ----
+    // Käytä samaa ihomaskia kuin Varilukitus (vakautus.rs). Laske maskin
+    // sisällä olevien a/b-arvojen hajonta ja kylmien poikkeavien pikselien
+    // osuus. Tämä löytää paikallisen vihreän läikän, joka ei näy koko kuvan
+    // keskiarvossa (Uuno 3:41, Presidentin Vävy 0:26, E03 2:56).
+    let iho = crate::vakautus::luokkamaski("iho", &lab.l, &lab.ab);
+    let (mut ia, mut ia2, mut im, mut ivihrea) = (0.0f64, 0.0f64, 0usize, 0usize);
+    for i in 0..lab.l.data.len() {
+        let w = iho.data[i];
+        if w < 0.5 {
+            continue;
+        }
+        let a = lab.ab.x.data[i] as f64;
+        let b = lab.ab.y.data[i] as f64;
+        ia += a; ia2 += a * a; im += 1;
+        // Vihreä (a selvästi negatiivinen) tai sininen (b negatiivinen)
+        // iholla on mahdoton sävy — laske nämä erikseen.
+        if a < -5.0 || b < -8.0 { ivihrea += 1; }
+    }
+    let (iho_hajonta, iho_vihrea_osuus) = if im > 20 {
+        let ma = ia / im as f64;
+        ((ia2 / im as f64 - ma * ma).max(0.0).sqrt() as f32,
+         ivihrea as f32 / im as f32)
+    } else { (0.0, 0.0) };
+
+    // Kylmä värivuoto missä tahansa valoisassa kohdassa (hiukset, vaatteet,
+    // tausta). Laske 8×8-blokkien keskiarvot: yksittäinen vihreä juova ei
+    // näy koko kuvan keskiarvossa mutta näkyy blokissa.
+    let (bw, bh) = (8usize, 8usize);
+    let (w, h) = (lab.l.w, lab.l.h);
+    let (mut kylma_blokkeja, mut kaikkia_blokkeja) = (0usize, 0usize);
+    for by in (0..h).step_by(bh) {
+        for bx in (0..w).step_by(bw) {
+            let (mut sa, mut n) = (0.0f32, 0usize);
+            for y in by..(by + bh).min(h) {
+                for x in bx..(bx + bw).min(w) {
+                    let j = y * w + x;
+                    if lab.l.data[j] > 20.0 && lab.l.data[j] < 95.0 {
+                        sa += lab.ab.x.data[j];
+                        n += 1;
+                    }
+                }
+            }
+            if n < 20 { continue; }
+            kaikkia_blokkeja += 1;
+            if (sa / n as f32) < -4.5 { kylma_blokkeja += 1; }
+        }
+    }
+    let kylma_vuoto_osuus = if kaikkia_blokkeja > 0 {
+        kylma_blokkeja as f32 / kaikkia_blokkeja as f32
+    } else { 0.0 };
+
     Mittarit {
         kroma: kroma_ka,
         kroma_p99: p99,
@@ -367,6 +481,10 @@ fn mittarit(k: &Bgr) -> Mittarit {
         a_ka,
         b_ka,
         savy,
+        iho_hajonta,
+        iho_vihrea_osuus,
+        pimea: kroma_ka < 3.0,
+        kylma_vuoto_osuus,
     }
 }
 
@@ -376,7 +494,33 @@ pub fn laaturaportti(video: &str, naytteita: usize, malli: &str, seis: &AtomicBo
     let kansio = p.with_file_name(format!("{}_quality_report", p.file_stem().unwrap_or_default().to_string_lossy()));
     std::fs::create_dir_all(&kansio)?;
     let n = naytteita.clamp(1, t.n);
-    let kehykset: Vec<usize> = (0..n).map(|i| ((i as f64 + 0.5) * t.n as f64 / n as f64) as usize).collect();
+    // Älykäs näytteenotto: puolet tasavälein, puolet Laadunvalvonnan
+    // havaitsemista ongelmakohdista (harmaat, läikät, värihypyt). Näin
+    // quality raportoi juuri ne kohdat, jotka kaipaavat korjausta.
+    let mut kehykset: Vec<usize> = (0..n).map(|i| ((i as f64 + 0.5) * t.n as f64 / n as f64) as usize).collect();
+    let ongelma_kohtia = n / 2;
+    if ongelma_kohtia > 0 {
+        match crate::putki::tarkista_video(video, 320, 4.0, 0.35, seis) {
+            Ok(tark) => {
+                let mut ehdotukset = tark.harmaat.clone();
+                ehdotukset.extend(tark.laikut);
+                ehdotukset.extend(tark.hypyt);
+                ehdotukset.sort_unstable();
+                ehdotukset.dedup();
+                if !ehdotukset.is_empty() {
+                    // Jaa tasaisesti ongelmalistan yli, korvaa jälkimmäinen puoli
+                    for i in 0..ongelma_kohtia {
+                        let idx = ((i as f64 + 0.5) * ehdotukset.len() as f64 / ongelma_kohtia as f64) as usize;
+                        kehykset[n - ongelma_kohtia + i] = ehdotukset[idx.min(ehdotukset.len() - 1)];
+                    }
+                    loki(&format!("Quality report: {} problem frames from frame check included in samples", ehdotukset.len()));
+                }
+            }
+            Err(e) => loki(&format!("Quality report: frame check unavailable ({e}) — using even sampling")),
+        }
+    }
+    kehykset.sort_unstable();
+    kehykset.dedup();
     // Kalibroitu tunnetuilla hyvillä/huonoilla kuvilla: tarkat kyllä/ei-kysymykset erottelevat luotettavasti,
     // yleinen "arvioi 1–10" tai "etsi virheet" -kysymys merkitsee lähes kaiken virheelliseksi.
     let ohje = TARKISTUSLISTA;
@@ -408,32 +552,61 @@ pub fn laaturaportti(video: &str, naytteita: usize, malli: &str, seis: &AtomicBo
                 huomiot.push(h);
             }
         };
-        // näkömallin havainnot
-        if kylla("skin_wrong") {
-            lisaa("iho", 3, String::new());
-        }
-        if kylla("color_cast") {
-            // pelkkä mallin arvio on vain "tarkista"; mitattu sävy nostaa ongelmaksi
-            if m.savy {
-                lisaa("savy", 2, format!("measured colour cast (a {:.0}, b {:.0})", m.a_ka, m.b_ka));
-            } else {
-                lisaa("savy", 1, String::new());
+        // ---- Ristiriitasääntö (kroma < 3) ----
+        // Mitattu kroma on luotettavampi kuin vision-malli erittäin pimeissä
+        // kohdissa. Jos kuva on lähes musta (kroma 0) eikä siinä ole mitään
+        // väritettävää, mallin "ylikyllästynyt purppura" / "harmaa alue" on
+        // väärä positiivi. Merkitse odotetuksi pimeäksi kohtaukseksi.
+        if m.pimea {
+            // Vakavuus 0: ei lasketa ongelmaksi, mutta näytetään selitys.
+            lisaa("pimea_kohtaus", 0, format!("dark scene (chroma {:.1}) — colour not assessable", m.kroma));
+        } else {
+            // näkömallin havainnot (vain jos kuva on väritetty)
+            if kylla("skin_wrong") {
+                lisaa("iho", 3, String::new());
+            }
+            if kylla("color_cast") {
+                // pelkkä mallin arvio on vain "tarkista"; mitattu sävy nostaa ongelmaksi
+                if m.savy {
+                    lisaa("savy", 2, format!("measured colour cast (a {:.0}, b {:.0})", m.a_ka, m.b_ka));
+                } else {
+                    lisaa("savy", 1, String::new());
+                }
+            }
+            if kylla("grey_patch") && !m.laikku {
+                lisaa("harmaa_alue", 1, String::new());
+            }
+            if kylla("whole_grey") {
+                lisaa("harmaa_alue", 3, String::new());
             }
         }
-        if kylla("grey_patch") && !m.laikku {
-            // malli sekoittaa joskus harmaan seinän värittämättömään alueeseen: ilman mittausta vain "tarkista"
-            lisaa("harmaa_alue", 1, String::new());
-        }
-        if kylla("whole_grey") {
-            lisaa("harmaa_alue", 3, String::new());
-        }
         // mitatut havainnot täydentävät mallia
-        if m.kroma < 4.0 {
+        if m.kroma < 4.0 && !m.pimea {
             lisaa("harmaa_alue", 3, format!("frame almost uncoloured (mean chroma {:.1})", m.kroma));
-        } else if m.laikku {
+        } else if m.laikku && !m.pimea {
             lisaa("harmaa_alue", 2, "uncoloured patch (measured)".into());
         }
-        if m.kroma_p99 > 85.0 {
+        // Paikallinen ihonvärin poikkeama: ihomaskin a/b-hajonta tai
+        // selvästi kylmien ihopikselien osuus. Löytää vihreän läikän, joka
+        // ei näy koko kuvan keskiarvossa.
+        if !m.pimea && (m.iho_vihrea_osuus > 0.08 || m.iho_hajonta > 9.0) {
+            lisaa("iho_paikallinen", 3, format!(
+                "local skin colour deviation (hajonta {:.1}, cold {:.0} % of skin)",
+                m.iho_hajonta, m.iho_vihrea_osuus * 100.0));
+        }
+        // Kylmä värivuoto 8×8-blokissa (hiukset, vaatteet). Tarvitaan
+        // vision-mallin vahvistus: mitattu vuoto yksinään antaa vääriä
+        // positiiveja luonnollisesti viileissä kohtauksissa (noint7trailer
+        // 1,6–2,9 %: mallin mukaan "natural colors"). Uunon vihreällä juovalla
+        // malli sanoi "greenish skin" → oikea ongelma.
+        if !m.pimea && m.kylma_vuoto_osuus > 0.01 {
+            let vahvistus = kylla("skin_wrong") || kylla("color_cast");
+            lisaa("kylma_vuoto", if vahvistus { 2 } else { 1 }, format!(
+                "cold colour bleeding in {:.1} % of 8x8 blocks{}",
+                m.kylma_vuoto_osuus * 100.0,
+                if vahvistus { "" } else { " (not confirmed by vision model — check by eye)" }));
+        }
+        if m.kroma_p99 > 85.0 && !m.pimea {
             lisaa("ylikyllainen", 1, format!("very saturated colours (chroma 99th pct = {:.0})", m.kroma_p99));
         }
         let malli_huomio = v["note"].as_str().unwrap_or_default().trim().to_string();
@@ -442,10 +615,13 @@ pub fn laaturaportti(video: &str, naytteita: usize, malli: &str, seis: &AtomicBo
         }
         let kuvaus = huomiot.join("; ");
         let (kr, harmaa) = (m.kroma, m.harmaa);
+        let (ih, iv, kv, pimea) = (m.iho_hajonta, m.iho_vihrea_osuus, m.kylma_vuoto_osuus, m.pimea);
         let kunnossa = vakavuus < 2;
         let kuva = format!("k_{f:07}.jpg");
         image::save_buffer(kansio.join(&kuva), &k.rgb(), k.w as u32, k.h as u32, image::ExtendedColorType::Rgb8)?;
-        havainnot.push(Havainto { kehys: f, aika: aikateksti(t.aika(f)), kunnossa, vakavuus, ongelmat, kuvaus, kroma: kr, harmaa_osuus: harmaa, kuva });
+        havainnot.push(Havainto { kehys: f, aika: aikateksti(t.aika(f)), kunnossa, vakavuus, ongelmat, kuvaus,
+                                  kroma: kr, harmaa_osuus: harmaa, iho_hajonta: ih, iho_vihrea_osuus: iv,
+                                  kylma_vuoto_osuus: kv, pimea, kuva });
         let nopeus = (i + 1) as f64 / t0.elapsed().as_secs_f64().max(1e-6);
         edistys(&format!("Quality report: {}/{n} frames ({:.0} %)  remaining ~{}", i + 1, 100.0 * (i + 1) as f64 / n as f64,
                          &aikateksti((n - i - 1) as f64 / nopeus)[..7]), i + 1, n);
@@ -453,7 +629,8 @@ pub fn laaturaportti(video: &str, naytteita: usize, malli: &str, seis: &AtomicBo
     let html = kirjoita_html(&kansio, video, malli, &havainnot)?;
     std::fs::write(kansio.join("report.json"), serde_json::to_string_pretty(&havainnot)?)?;
     let ongelmia = havainnot.iter().filter(|h| !h.kunnossa).count();
-    loki(&format!("Quality report done: problems in {ongelmia}/{n} samples. {}", html.display()));
+    // `kehykset` voi supistua dedupissa, joten raportoi todellinen havaintomäärä.
+    loki(&format!("Quality report done: problems in {ongelmia}/{} samples. {}", havainnot.len(), html.display()));
     Ok(Raportti { html, havainnot })
 }
 
@@ -471,9 +648,10 @@ fn kirjoita_html(kansio: &Path, video: &str, malli: &str, h: &[Havainto]) -> Res
         let nimet: Vec<&str> = x.ongelmat.iter().map(|o| ongelman_nimi(o)).collect();
         let taso = if x.vakavuus == 1 { "check".to_string() } else { "●".repeat(x.vakavuus as usize) };
         rivit += &format!(
-            "<tr class=\"v{}\"><td><img src=\"{}\" loading=\"lazy\"></td><td><b>{}</b><br>frame {}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1} / {:.0} %</td></tr>\n",
+            "<tr class=\"v{}\"><td><img src=\"{}\" loading=\"lazy\"></td><td><b>{}</b><br>frame {}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1} / {:.0} %</td><td>{:.1} / {:.0} %{}</td></tr>\n",
             x.vakavuus, x.kuva, x.aika, x.kehys, taso, html_suojaa(&nimet.join(", ")),
-            html_suojaa(&x.kuvaus), x.kroma, 100.0 * x.harmaa_osuus);
+            html_suojaa(&x.kuvaus), x.kroma, 100.0 * x.harmaa_osuus,
+            x.iho_hajonta, 100.0 * x.iho_vihrea_osuus, if x.pimea { " (dark)" } else { "" });
     }
     let kaikki: String = h.iter().map(|x| format!("<a href=\"{}\" title=\"{} {}\" class=\"{}\"><img src=\"{}\" loading=\"lazy\"></a>",
                                                    x.kuva, x.aika, html_suojaa(&x.kuvaus), if x.kunnossa { "ok" } else { "fault" }, x.kuva)).collect();
@@ -489,7 +667,7 @@ td img{{width:320px;border-radius:4px}} tr.v1 td:nth-child(3){{color:var(--v1)}}
 <h1>Quality report</h1><p class="yht">{}<br>Vision model {} · {} samples · problems in <b>{}</b> samples · {} to check.
 The rating combines the vision model's answers with measured values (grey frames, patches, colour cast); check the marked spots by eye.</p>
 <h2>Findings (most severe first)</h2>
-<table><tr><th>Image</th><th>Position</th><th>Severity</th><th>Problem</th><th>Description</th><th>Chroma / grey</th></tr>
+<table><tr><th>Image</th><th>Position</th><th>Severity</th><th>Problem</th><th>Description</th><th>Chroma / grey</th><th>Skin (hajonta / cold %)</th></tr>
 {}</table><h2>All samples</h2><div class="kaikki">{}</div></body></html>"#,
         html_suojaa(video), html_suojaa(malli), h.len(), ongelmat.len(), tarkista, if rivit.is_empty() { "<tr><td colspan=6>No problems found.</td></tr>".into() } else { rivit }, kaikki);
     let polku = kansio.join("report.html");

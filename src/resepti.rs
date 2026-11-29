@@ -3,6 +3,7 @@
 //! kiinnipisteen valittu versio on resepti, ja välit interpoloidaan reseptien välillä.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
@@ -28,7 +29,10 @@ pub struct Resepti {
 
 impl Default for Resepti {
     fn default() -> Self {
-        Resepti { menetelma: "ddcolor_suomi".into(), referenssi: String::new(), ref_voima: 0.7, h: 0.0, s: 1.0, v: 1.0, nimi: String::new() }
+        let ref_polku = crate::video::sovelluskansio().join("sd_paletti_referenssi.png");
+        Resepti { menetelma: "ddcolor_l_modelscope".into(),
+                  referenssi: if ref_polku.is_file() { ref_polku.to_string_lossy().into_owned() } else { String::new() },
+                  ref_voima: 0.5, h: 0.0, s: 1.0, v: 1.0, nimi: String::new() }
     }
 }
 
@@ -49,6 +53,23 @@ impl Resepti {
         if v.is_empty() { None } else { Some(v.join("; ")) }
     }
 
+    /// Interpoloi kaksi reseptiä LCh-henkisesti: sävy (h) asteilla,
+    /// kylläisyys ja kirkkaus kertoimina. Menetelmä ja referenssi valitaan
+    /// lähemmästä kiinnipisteestä (ei sekoiteta eri malleja).
+    pub fn sekoita(&self, muu: &Resepti, w: f32) -> Resepti {
+        let w = w.clamp(0.0, 1.0);
+        let lahin = if w < 0.5 { self } else { muu };
+        Resepti {
+            menetelma: lahin.menetelma.clone(),
+            referenssi: lahin.referenssi.clone(),
+            ref_voima: self.ref_voima * (1.0 - w) + muu.ref_voima * w,
+            h: self.h * (1.0 - w) + muu.h * w,
+            s: self.s * (1.0 - w) + muu.s * w,
+            v: self.v * (1.0 - w) + muu.v * w,
+            nimi: "auto".into(),
+        }
+    }
+
     pub fn uusi(menetelma: &str, nimi: &str) -> Self {
         Resepti { menetelma: menetelma.into(), nimi: nimi.into(), ..Default::default() }
     }
@@ -63,7 +84,7 @@ impl Resepti {
 
     pub fn kuvaus(&self) -> String {
         let mut t = match mallit::tieto(&self.menetelma) {
-            Some(_) => mallit::kuvaus(&self.menetelma).unwrap_or_default(),
+            Some(_) => crate::vertailu::ruudun_nimi(&self.menetelma),
             None => "Colour transfer from a reference".to_string(),
         };
         if !self.referenssi.is_empty() && self.menetelma != SIIRTO {
@@ -113,13 +134,26 @@ pub const KIRJAIMET: [&str; 6] = ["A", "B", "C", "D", "E", "F"];
 
 /// Kiinnipisteen ehdotukset A–E (F = käsisäätö lasketaan erikseen). Ilman referenssiä B ja E puuttuvat.
 pub fn ehdokkaat(ddcolor: &str, referenssi: &str, ref_voima: f32) -> Vec<Option<Resepti>> {
-    let ref_ = !referenssi.is_empty();
+    // Automaattinen historiallinen referenssi (1939 Technicolor, CC0 PD), jos käyttäjä ei ole valinnut.
+    // Tämä täyttää B/E-kohdat myös ilman käyttäjän referenssiä.
+    let hist = PathBuf::from(crate::video::sovelluskansio())
+        .join("referenssit").join("historiallinen_paletti.png");
+    let ref_polku = if referenssi.is_empty() && hist.is_file() {
+        hist.to_string_lossy().into_owned()
+    } else { referenssi.to_string() };
+    let ref_ = !ref_polku.is_empty();
+
+    // Aikakausikohtaiset ehdokkaat: C = 1950-luku (moderni, paras kompromissi),
+    // D = 1930-luku (technicolor, tasaisin), E = 1970-luku (kebabkenraali).
+    let mut muut: Vec<&str> = ["ddcolor_suomi_moderni", "ddcolor_suomi_technicolor", "kebabkenraali", "ddcolor_suomi"]
+        .into_iter().filter(|m| *m != ddcolor).take(3).collect();
+    while muut.len() < 3 { muut.push("ddcolor_suomi"); }
     vec![
-        Some(Resepti::uusi(ddcolor, "A: DDColor (automatic)")),
-        ref_.then(|| Resepti { referenssi: referenssi.into(), ref_voima, ..Resepti::uusi(ddcolor, "B: DDColor + reference") }),
-        Some(Resepti::uusi("ddcolor_suomi_technicolor", "C: Technicolor style")),
-        Some(Resepti::uusi("ddcolor_suomi_eastmancolor", "D: Eastmancolor style")),
-        ref_.then(|| Resepti { referenssi: referenssi.into(), ..Resepti::uusi(SIIRTO, "E: Colour transfer (palette)") }),
+        Some(Resepti::uusi(ddcolor, &format!("A: {} (default)", crate::vertailu::ruudun_nimi(ddcolor)))),
+        ref_.then(|| Resepti { referenssi: ref_polku.clone(), ref_voima, ..Resepti::uusi(ddcolor, &format!("B: {} + historical palette", crate::vertailu::ruudun_nimi(ddcolor))) }),
+        Some(Resepti::uusi(muut[0], &format!("C: {} (1950s)", crate::vertailu::ruudun_nimi(muut[0])))),
+        Some(Resepti::uusi(muut[1], &format!("D: {} (1930s)", crate::vertailu::ruudun_nimi(muut[1])))),
+        ref_.then(|| Resepti { referenssi: ref_polku, ..Resepti::uusi(SIIRTO, "E: Historical palette transfer") }),
     ]
 }
 

@@ -223,8 +223,10 @@ impl Testi {
                 s.tila_valilehti = Valilehti::Exemplar;
                 s.aloita();
             }, |s| s.ajo.is_none() && !s.tyo_kaynnissa, move |s| {
+                // lähteen ääni siirtyy myös Exemplar-tulokseen
+                let aani = Tiedot::lue(&k3.join("exemplar.mkv").to_string_lossy()).map(|t| t.aanta).unwrap_or(false);
                 let n = kuvia(&k3.join("exemplar.mkv"));
-                (n == 100 && s.tila.lock().unwrap().0 == "Done.", format!("{n} kuvaa, {}", s.tila.lock().unwrap().0))
+                (n == 100 && aani && s.tila.lock().unwrap().0 == "Done.", format!("{n} kuvaa, ääni {aani}, {}", s.tila.lock().unwrap().0))
             }),
             a("Avustaja: laaturaportti tuotetusta videosta", 600, |s| {
                 s.valilehti = Valilehti::Avustaja;
@@ -323,6 +325,27 @@ impl Testi {
                 let n = kuvia(&PathBuf::from(&s.s.k_ulos));
                 (n == 100, format!("{n} kuvaa"))
             }),
+            a("kuvakaappaus: korjaa", 20, |_| {}, kaappaa(&kansio, "korjaa"), |_| (true, String::new())),
+            a("Mallivertailu (SBS) 2 s: kaikki mallit rinnakkain", 900, |s| {
+                s.valilehti = Valilehti::Varita;
+                s.s.nayte_alku = 0.0;
+                s.s.nayte_kesto = 0.0;
+                s.s.esik_kesto = 2.0;
+                s.aloita_sbs();
+            }, |s| s.ajo.is_none() && s.soitin.as_ref().map(|p| p.tex.is_some()).unwrap_or(false), |s| match &s.soitin {
+                Some(p) => {
+                    let t = Tiedot::lue(&p.ulos).ok();
+                    let lahde = Tiedot::lue(&s.s.v_video).unwrap();
+                    let rw = lahde.w.min(640) / 2 * 2;
+                    let mallit = crate::mallit::ddcolor_mallit().into_iter().filter(|m| crate::mallit::on_ladattu(m)).count();
+                    let sarakkeita = ((mallit + 1) as f64).sqrt().ceil() as usize;
+                    let (n, w, aani) = t.map(|t| (t.n, t.w, t.aanta)).unwrap_or((0, 0, false));
+                    (n == 50 && w == sarakkeita * rw && aani == lahde.aanta && !p.vertaa,
+                     format!("{n} kuvaa, leveys {w} ({mallit} mallia + alkuperäinen), ääni {aani}"))
+                }
+                None => (false, s.tila.lock().unwrap().0.clone()),
+            }),
+            a("kuvakaappaus: sbs", 20, |_| {}, kaappaa(&kansio, "sbs"), |s| { s.soitin = None; (true, String::new()) }),
             a("Lisäosat: kaikki asennettu", 30, |s| s.valilehti = Valilehti::Lisaosat, |s| s.ollama.is_some(), |s| {
                 let puuttuu: Vec<_> = crate::lisaosat::osat().into_iter().filter(|o| o.asennettu.is_none()).map(|o| o.nimi).collect();
                 let nako = s.ollama.as_ref().map(|t| t.nakomallit.len()).unwrap_or(0);

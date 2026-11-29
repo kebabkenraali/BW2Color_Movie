@@ -2,7 +2,8 @@
 Vain värikuvat säilytetään (mustavalkoiset ja seepiasävytetyt hylätään). Jokaisesta kuvasta
 kirjataan tekijä, arkisto ja lisenssi tiedostoon lahteet_finna.jsonl (tekijämaininta julkaisussa).
 
-Käyttö: python finna_lataa.py KOHDEKANSIO [--alku 1950] [--loppu 1990]
+Käyttö: python finna_lataa.py KOHDEKANSIO [--alku 1950] [--loppu 1990] [--haku "hiekkatie OR soratie"]
+--haku kohdentaa aineiston (esim. virhe, jota malli tekee: kesäinen hiekkamaa värittyy lumeksi).
 """
 import argparse, io, json, sys, threading, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -27,8 +28,8 @@ def hae(url, yrityksia=4):
             time.sleep(2 * (i + 1))
 
 
-def sivu(alku, loppu, n):
-    q = [("lookfor", "*"), ("limit", "100"), ("page", str(n)),
+def sivu(alku, loppu, n, haku="*"):
+    q = [("lookfor", haku), ("limit", "100"), ("page", str(n)),
          ("filter[]", 'usage_rights_str_mv:"usage_A"'), ("filter[]", 'format:"0/Image/"'),
          ("filter[]", f'search_daterange_mv:"[{alku} TO {loppu}]"')] + [("field[]", k) for k in KENTAT]
     return json.loads(hae(API + "?" + urllib.parse.urlencode(q)))
@@ -56,6 +57,7 @@ def main():
     p.add_argument("--alku", type=int, default=1950)
     p.add_argument("--loppu", type=int, default=1990)
     p.add_argument("--saikeita", type=int, default=6)
+    p.add_argument("--haku", default="*", help="Finnan hakulauseke (oletus: kaikki)")
     p.add_argument("--enintaan", type=int, default=0, help="lopeta, kun näin monta värikuvaa on hyväksytty (0 = ei rajaa)")
     a = p.parse_args()
     kohde = Path(a.kohde)
@@ -100,14 +102,14 @@ def main():
             luettelo.open("a", encoding="utf-8").write(json.dumps(tieto, ensure_ascii=False) + "\n")
             tilasto["ok"] += 1
 
-    eka = sivu(a.alku, a.loppu, 1)
+    eka = sivu(a.alku, a.loppu, 1, a.haku)
     yht = eka["resultCount"]
     sivuja = (yht + 99) // 100
     print(f"Finna: {yht} vapaata kuvaa {a.alku}–{a.loppu}, {sivuja} sivua", flush=True)
     with ThreadPoolExecutor(a.saikeita) as ex:
         for n in range(1, sivuja + 1):
             try:
-                d = eka if n == 1 else sivu(a.alku, a.loppu, n)
+                d = eka if n == 1 else sivu(a.alku, a.loppu, n, a.haku)
             except Exception as e:
                 print(f"sivu {n}: {e}", flush=True)
                 continue

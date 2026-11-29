@@ -12,7 +12,9 @@ from pathlib import Path
 TYYLIT = ["automaattinen", "technicolor", "eastmancolor", "kodachrome", "moderni"]
 OTSAKE = {"User-Agent": "Varita-koulutusaineisto/1.0 (avoin varityssovellus)"}
 # lähteen oletustyyli, jos kuvaus ei kerro filmiä
-OLETUS = {"finna": 0, "finna_1950_1980": 0, "commons": 4, "fedflix": 2, "prelinger": 2, "elokuvat": 2, "kodachrome": 3}
+# 2000-luvun valokuvat (Commons 2001–, Finna 2000–) = moderni; Finnan hiekka-aineisto 1950–1995 = automaattinen
+OLETUS = {"finna": 0, "finna_1950_1980": 0, "commons": 4, "fedflix": 2, "prelinger": 2, "elokuvat": 2, "kodachrome": 3,
+          "hiekka": 0, "hiekka_commons": 4, "finna_2000": 4, "commons_moderni": 4}
 
 
 def hae(url):

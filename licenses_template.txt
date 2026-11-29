@@ -7,9 +7,16 @@ generated with `python tools/licenses.py`.
 
 1. BW2COLOR MOVIE'S OWN CODE
 ----------------------------
-BW2Color Movie (src, build scripts, training tools, documentation)     MIT – see LICENSE
+BW2Color Movie (src, build scripts, training tools, documentation)     Apache-2.0 – see LICENSE
 You may use, modify and distribute the code freely, also commercially, as long as the copyright and
 permission notice in LICENSE is kept with copies.
+
+1b. OWN COLORIZATION MODELS — CC0 1.0 (project's own contribution only)
+----------------------------------------------------------------------
+The project's fine-tuning of DDColor weights is dedicated to CC0 1.0 Universal. CC0 covers only
+the project's own changes; the DDColor base remains Apache-2.0 with notices in LICENSE and NOTICE.
+CC0 grants no patent licence and does not remove CC BY image attribution duties.
+See models/<model>/MALLILISENSSI.txt. Weights are not published before provenance audit.
 
 
 2. FILES DISTRIBUTED WITH THE RELEASE
@@ -33,7 +40,7 @@ models/ddcolor_suomi/ddcolor_suomi.onnx
                            output colour gain. Details: MODEL_CARD.md. Training data sources and credits:
                            TRAINING_DATA.txt.
 models/tunnistin/varittamaton.onnx
-                           MIT (same as the application). The project's own uncoloured-area detector (U-Net),
+                           CC0 1.0 for the project's own contribution (Apache-2.0 DDColor base). The project's own uncoloured-area detector (U-Net),
                            trained on the same freely licensed material.
 
 

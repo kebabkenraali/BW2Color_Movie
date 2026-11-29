@@ -43,6 +43,7 @@ pub fn ffmpeg_oma() -> Option<PathBuf> {
 fn mallin_lisenssi(t: &mallit::MalliTieto) -> &'static str {
     match t.tyyppi {
         mallit::Tyyppi::DDColor => "Apache-2.0 (DDColor)",
+        mallit::Tyyppi::Kebabkenraali => "DINOv2 ViT-S/14 (Apache-2.0); locally fine-tuned model",
     }
 }
 

@@ -18,6 +18,9 @@ def main():
     fedflix = lue(kansio / "fedflix" / "lahteet_fedflix.jsonl")
     elokuvat = lue(kansio / "elokuvat" / "lahteet_elokuvat.jsonl")
     koda = [r for r in lue(kansio / "kodachrome" / "lahteet_kodachrome.jsonl") if r.get("kuvia")]
+    # kohdennettu aineisto: kesäinen hiekka-, sora- ja pölymaa (malli väritti sen lumeksi)
+    hiekka = lue(kansio / "hiekka" / "lahteet_finna.jsonl")
+    hiekka_c = lue(kansio / "hiekka_commons" / "lahteet_commons.jsonl")
     rivit = [
         "BW2COLOR MOVIE – TRAINING DATA OF THE FINE-TUNED COLORIZATION MODEL (ddcolor_suomi)",
         "=" * 80,
@@ -59,8 +62,21 @@ def main():
               "URAA (1996) restored US copyright in many of them.", "-" * 80]
     for e in sorted(elokuvat, key=lambda x: (str(x.get("vuosi") or ""), x["id"])):
         rivit.append(f"{e.get('otsikko')} ({e.get('vuosi')}). {e.get('tekija') or ''}. {e['lahde']}")
+    rivit += ["", f"7. FINNA.FI, SAND, GRAVEL AND DUST – {len(hiekka)} photographs (1950–1995)",
+              "Targeted material: summer dirt roads, beaches, riding tracks and dusty ground, which the model otherwise",
+              "coloured like snow.", "-" * 80]
+    for f in sorted(hiekka, key=lambda x: (x.get("arkisto") or "", x.get("vuosi") or "", x["id"])):
+        tekija = ", ".join(t for t in f.get("tekija") or [] if t) or "author unknown"
+        rivit.append(f"{f.get('otsikko') or '(untitled)'} ({f.get('vuosi') or 'year ?'}). {tekija}. "
+                     f"{f.get('arkisto')}. {f.get('lisenssi')}. {f['lahde']}")
+    rivit += ["", f"8. WIKIMEDIA COMMONS, SAND, GRAVEL AND DUST – {len(hiekka_c)} photographs (2001–), CC0",
+              "Targeted material as in section 7 (searches: dirt road, gravel road, sand dune, beach sand, horse riding).",
+              "-" * 80]
+    for c in sorted(hiekka_c, key=lambda x: x["id"]):
+        rivit.append(f"{c.get('otsikko')} ({c.get('vuosi')}). {c.get('tekija') or 'author unknown'}. "
+                     f"{c.get('lisenssi')}. {c['lahde']}")
     ulos.write_text("\n".join(rivit) + "\n", encoding="utf-8")
-    print(f"{ulos}: {len(finna)} + {len(commons)} images, {len(prel)} + {len(koda)} + {len(fedflix)} + {len(elokuvat)} films")
+    print(f"{ulos}: {len(finna)} + {len(commons)} + {len(hiekka)} + {len(hiekka_c)} images, {len(prel)} + {len(koda)} + {len(fedflix)} + {len(elokuvat)} films")
 
 
 if __name__ == "__main__":

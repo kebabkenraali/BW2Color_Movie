@@ -59,6 +59,48 @@ impl Bgr {
         Bgr { w, h, data }
     }
 
+    /// Bilateraalinen kohinanpoisto harmaakuvalle. Tasoittaa sileät alueet
+    /// (filmikohina, pakkausartefaktit) mutta säilyttää korkean kontrastin
+    /// reunat (silmät, hiukset, vaatteiden ääriviivat), jotka ovat
+    /// väritysmallille tärkeitä. `voima` 0..1: 0 = ei muutosta.
+    pub fn bilateraalinen(&self, voima: f32, sigma_vari: f32) -> Bgr {
+        if voima <= 0.0 {
+            return self.clone();
+        }
+        let (w, h) = (self.w, self.h);
+        let harmaa = self.harmaa();
+        let r = 2usize;
+        let sv2 = 2.0 * sigma_vari * sigma_vari;
+        let mut ulos = Bgr::new(w, h);
+        ulos.data.par_chunks_mut(3).enumerate().for_each(|(i, p)| {
+            let x = i % w;
+            let y = i / w;
+            let kesk = harmaa[i] as f32;
+            let mut sum = 0.0f32;
+            let mut paino_sum = 0.0f32;
+            for dy in -(r as isize)..=r as isize {
+                for dx in -(r as isize)..=r as isize {
+                    let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let yy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    let j = yy * w + xx;
+                    let arvo = harmaa[j] as f32;
+                    let sr2 = (dx * dx + dy * dy) as f32;
+                    let sw = (-0.5 * sr2 / 4.0).exp();
+                    let dv = arvo - kesk;
+                    let sr = (-0.5 * dv * dv / sv2).exp();
+                    let paino = sw * sr;
+                    sum += arvo * paino;
+                    paino_sum += paino;
+                }
+            }
+            let tulos = if paino_sum > 1e-6 { sum / paino_sum } else { kesk };
+            let sekoitettu = kesk + (tulos - kesk) * voima;
+            let v = sekoitettu.clamp(0.0, 255.0) as u8;
+            p[0] = v; p[1] = v; p[2] = v;
+        });
+        ulos
+    }
+
     pub fn vierekkain(kuvat: &[&Bgr]) -> Bgr {
         let h = kuvat.iter().map(|k| k.h).max().unwrap_or(0);
         let w: usize = kuvat.iter().map(|k| k.w).sum();

@@ -41,7 +41,7 @@ def main():
     lataaja = torch.utils.data.DataLoader(data, batch_size=8, num_workers=6)
     n = 0
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        for L, ab in lataaja:
+        for L, ab, _tyyli in lataaja:  # Aineisto palauttaa nyt myös tyylin
             x = lab2rgb(torch.cat([L, torch.zeros_like(ab)], 1).cuda())
             ennuste = m(x).float().cpu()
             for j in range(len(L)):

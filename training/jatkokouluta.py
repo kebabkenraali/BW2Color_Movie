@@ -19,6 +19,8 @@ import torch.nn.functional as F
 from PIL import Image, ImageFilter
 from skimage import color as skcolor
 
+from vaateaineisto import lue_hyvaksytyt
+
 REPO = Path(__file__).resolve().parents[1] / "DDColor"
 
 
@@ -46,21 +48,23 @@ TYYLEJA = 5
 
 def _varidekooderi_tyylilla(self, x, img_features):
     """MultiScaleColorDecoder.forward, johon lisätty filmityyli: tyylivektori (self._tyyli [N,C]) lisätään
-    kaikkiin värikyselyihin. Tyyli 0 (automaattinen) opitaan kaikkien tyylien sekoituksena."""
+    kaikkiin värikyselyihin dekooderin normalisoinnin jälkeen, juuri ennen värivektoreita. (Kierroksilla 5–8
+    se lisättiin kyselyjen alkuarvoon, mutta ensimmäinen ristihuomio hukuttaa alkuarvon: gradientti ~1e-12,
+    eikä tyyli oppinut mitään.) Tyyli 0 (automaattinen) opitaan kaikkien tyylien sekoituksena."""
     src, pos = self._get_src_and_pos(x)
     bs = src[0].shape[1]
     query_embed = self.query_embed.weight.unsqueeze(1).repeat(1, bs, 1)
     output = self.query_feat.weight.unsqueeze(1).repeat(1, bs, 1)
-    tyyli = getattr(self, "_tyyli", None)
-    if tyyli is not None:
-        output = output + tyyli.unsqueeze(0)
     for i in range(self.num_layers):
         level_index = i % self.num_feature_levels
         output = self.transformer_cross_attention_layers[i](output, src[level_index], memory_mask=None,
                                                              memory_key_padding_mask=None, pos=pos[level_index], query_pos=query_embed)
         output = self.transformer_self_attention_layers[i](output, tgt_mask=None, tgt_key_padding_mask=None, query_pos=query_embed)
         output = self.transformer_ffn_layers[i](output)
-    decoder_output = self.decoder_norm(output).transpose(0, 1)
+    decoder_output = self.decoder_norm(output).transpose(0, 1)  # [N, Q, C]
+    tyyli = getattr(self, "_tyyli", None)
+    if tyyli is not None:
+        decoder_output = decoder_output + tyyli.unsqueeze(1)
     color_embed = self.color_embed(decoder_output)
     return torch.einsum("bqc,bchw->bqhw", color_embed, img_features)
 
@@ -250,14 +254,25 @@ def kromaero(out_ab, ab):
 
 def tiedostot(kansiot):
     v = []
+    kielletyt_osat = {"kuvat_vaatteet", "kuvat_univormut", "karanteeni_vaatteet",
+                      "karanteeni_univormut", "kebab_vaatteet", "kebab_univormut"}
     for k in kansiot:
-        v += sorted(Path(k).rglob("*.jpg"))
+        loytyneet = sorted(Path(k).rglob("*.jpg"))
+        for p in [Path(k), *loytyneet]:
+            if any(osa.casefold() in kielletyt_osat or osa.casefold().startswith("kebab_vaatteet_")
+                   for osa in p.parts):
+                raise ValueError(f"{p} on vaatetuskuvien ehdokas/vanha kooste; käytä --vaateaineistoa ja hyväksyttyä manifestia")
+        v += loytyneet
     return v
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--aineisto", nargs="+", required=True)
+    p.add_argument("--vaateaineisto", type=Path, action="append", default=[],
+                   help="Vaatetuskuvien kansio; toista erillisille aineistoille, esim. vaatteet ja univormut")
+    p.add_argument("--vaate-manifest", type=Path, action="append", default=[],
+                   help="Vastaava hyväksytty JSONL-manifesti; toista samassa järjestyksessä kuin --vaateaineisto")
     p.add_argument("--painot", required=True)
     p.add_argument("--ulos", required=True)
     p.add_argument("--koko", type=int, default=384)
@@ -276,8 +291,19 @@ def main():
     p.add_argument("--tyyli-lr", type=float, default=5e-4)
     p.add_argument("--tuplaa", nargs="*", default=["finna"],
                    help="lähteet, joiden kuvat otetaan koulutukseen kahdesti (kansion nimi)")
+    p.add_argument("--painota", nargs="*", default=[], metavar="LÄHDE=N",
+                   help="lähteen kuvat koulutukseen N kertaa (esim. hiekka=4); ohittaa --tuplaa-kertoimen")
     p.add_argument("--testi", action="store_true", help="vain muistikoe muutamalla askeleella")
     a = p.parse_args()
+    if len(a.vaateaineisto) != len(a.vaate_manifest):
+        p.error("jokaista --vaateaineisto-kansiota kohti tarvitaan vastaava --vaate-manifest")
+    try:
+        kaikki = tiedostot(a.aineisto)
+        for vaatekansio, manifesti in zip(a.vaateaineisto, a.vaate_manifest):
+            vaaterivit = lue_hyvaksytyt(manifesti, vaatekansio)
+            kaikki.extend(vaatekansio / r["tiedosto"] for r in vaaterivit)
+    except (OSError, ValueError) as e:
+        p.error(str(e))
     ulos = Path(a.ulos)
     ulos.mkdir(parents=True, exist_ok=True)
     DDColor, Diskriminaattori, haviot = tuo_ddcolor()
@@ -285,12 +311,18 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    kaikki = tiedostot(a.aineisto)
+    kaikki = sorted(set(kaikki))
     random.Random(0).shuffle(kaikki)
     val, koul = kaikki[:a.validointi], kaikki[a.validointi:]
     # suomalaiset kuvat (Finna) kahdesti: muuten amerikkalainen elokuva-aineisto hallitsisi;
     # samoin pienet "modernit" lähteet (Kodachrome, Commons), kun niitä halutaan painottaa
     koul = koul + [f for f in koul if f.parent.parent.name in a.tuplaa]
+    # kohdennettu painotus (esim. hiekka=4): lähteen kuvat yhteensä N kertaa, kun malli tekee niissä virheen
+    for maare in a.painota:
+        nimi, n = maare.split("=")
+        lisa = [f for f in koul if f.parent.parent.name == nimi]
+        lisa = lisa[:len(lisa) // (2 if nimi in a.tuplaa else 1)]  # tuplatuista vain alkuperäiset
+        koul += lisa * (int(n) - (2 if nimi in a.tuplaa else 1))
     haal = json.loads(Path(a.haalistuma).read_text(encoding="utf-8")) if a.haalistuma else None
     tyylit = json.loads(Path(a.tyylit).read_text(encoding="utf-8")) if a.tyylit else None
     (ulos / "validointi.txt").write_text("\n".join(map(str, val)), encoding="utf-8")

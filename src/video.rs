@@ -4,6 +4,9 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -61,7 +64,7 @@ pub fn ohjelma(nimi: &str) -> Result<PathBuf> {
     bail!("{tiedosto} not found. Install FFmpeg on the Add-ons tab or copy ffmpeg.exe and ffprobe.exe into {}", k.join("ffmpeg").join("bin").display())
 }
 
-fn komento(nimi: &str) -> Result<Command> {
+pub(crate) fn komento(nimi: &str) -> Result<Command> {
     let mut c = Command::new(ohjelma(nimi)?);
     c.creation_flags(EI_IKKUNAA);
     Ok(c)
@@ -310,6 +313,7 @@ pub fn aika_sekunneiksi(t: &str) -> Option<f64> {
 pub struct Lukija {
     lapsi: Child,
     ulos: ChildStdout,
+    luku_ns: Arc<AtomicU64>,
     pub w: usize,
     pub h: usize,
 }
@@ -335,12 +339,19 @@ impl Lukija {
         c.args(["-pix_fmt", "bgr24", "-f", "rawvideo", "-"]);
         let mut lapsi = c.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn().context("ffmpeg did not start")?;
         let ulos = lapsi.stdout.take().unwrap();
-        Ok(Lukija { lapsi, ulos, w, h })
+        Ok(Lukija { lapsi, ulos, luku_ns: Arc::new(AtomicU64::new(0)), w, h })
+    }
+
+    pub(crate) fn luku_aika_ns(&self) -> Arc<AtomicU64> {
+        self.luku_ns.clone()
     }
 
     pub fn seuraava(&mut self) -> Option<Bgr> {
         let mut k = Bgr::new(self.w, self.h);
-        match self.ulos.read_exact(&mut k.data) {
+        let alku = Instant::now();
+        let tulos = self.ulos.read_exact(&mut k.data);
+        self.luku_ns.fetch_add(alku.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        match tulos {
             Ok(()) => Some(k),
             Err(_) => None,
         }
@@ -439,8 +450,8 @@ impl Kirjoittaja {
 
     pub fn kirjoita(&mut self, k: &Bgr) -> Result<()> {
         let s = self.sisaan.as_mut().ok_or_else(|| anyhow!("writer closed"))?;
-        if s.write_all(&k.data).is_err() {
-            bail!("{}", self.virhe());
+        if let Err(e) = s.write_all(&k.data) {
+            bail!("{} (write error: {e})", self.virhe());
         }
         Ok(())
     }
@@ -448,7 +459,13 @@ impl Kirjoittaja {
     fn virhe(&self) -> String {
         let t = std::fs::read_to_string(&self.loki).unwrap_or_default();
         let t = t.trim();
-        format!("writing with ffmpeg failed: {}", &t[t.len().saturating_sub(800)..])
+        let mut osa = format!("writing with ffmpeg failed: {}", &t[t.len().saturating_sub(800)..]);
+        // Jos ffmpeg on tapettu ulkopuolelta, stderr on usein tyhjä. Kerro
+        // ainakin prosessin tila, jotta syy ei ole täysin näkymätön.
+        if t.is_empty() {
+            osa.push_str(" (ffmpeg produced no stderr — it was likely terminated externally)");
+        }
+        osa
     }
 
     pub fn sulje(mut self) -> Result<()> {

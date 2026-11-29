@@ -1,10 +1,11 @@
-//! Väritysmallit ONNX Runtimellä (DirectML-näytönohjain, CPU varalla). Mallit palauttavat vain a/b-kanavat;
+﻿//! Väritysmallit ONNX Runtimellä (DirectML-näytönohjain, CPU varalla). Mallit palauttavat vain a/b-kanavat;
 //! kirkkaus otetaan aina alkuperäisestä kuvasta.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use ort::ep::DirectML;
@@ -18,6 +19,7 @@ use crate::video::sovelluskansio;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tyyppi {
     DDColor,
+    Kebabkenraali,
 }
 
 pub struct MalliTieto {
@@ -32,19 +34,29 @@ pub struct MalliTieto {
 const FF: &str = "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/";
 
 pub const MALLIT: &[MalliTieto] = &[
-    MalliTieto { nimi: "ddcolor_suomi", kuvaus: "DDColor Suomi (fine-tuned on 1950s–80s colour film, automatic style)", tyyppi: Tyyppi::DDColor,
+    MalliTieto { nimi: "kebabkenraali", kuvaus: "DDColor-L yhdistetty + 2000+ -soup (kebab_opettaja + kebab_pd_elokuva + moderni data)", tyyppi: Tyyppi::DDColor,
+                 tiedosto: "kebabkenraali/kebabkenraali.onnx", url: None, koko_mt: 890 },
+    MalliTieto { nimi: "vaatekenraali", kuvaus: "DDColor-L + vaatteet ja sotilasunivormut (kokeellinen)", tyyppi: Tyyppi::DDColor,
+                 tiedosto: "vaatekenraali/vaatekenraali.onnx", url: None, koko_mt: 890 },
+    MalliTieto { nimi: "ddcolor_l_modelscope", kuvaus: "DDColor-L (ModelScope, ConvNeXt-L 198M, BigColor-aineisto)", tyyppi: Tyyppi::DDColor,
+                 tiedosto: "ddcolor_l_modelscope/ddcolor_l_modelscope.onnx", url: None, koko_mt: 911 },
+    MalliTieto { nimi: "ddcolor_suomi", kuvaus: "DDColor Suomi kierros 8 (1950-80 luvun värifilmi)", tyyppi: Tyyppi::DDColor,
                  tiedosto: "ddcolor_suomi/ddcolor_suomi.onnx", url: None, koko_mt: 934 },
 ];
 
 /// ddcolor_suomen filmityylit: sama mallitiedosto, toinen syöte "tyyli" (one-hot, indeksi 1..). Tyyli näkyy
 /// omana mallinaan, joten se toimii kaikkialla, missä mallin voi valita (Väritä, Exemplar, putki, komentorivi).
 const TYYLIPOHJA: &str = "ddcolor_suomi";
+/// Kaikki mallin tukemat tyylit — indeksit 1..4 pysyvät samoina kuin koulutuksessa.
+/// ONNX-mallin syöte on aina 5 (automaattinen + 4 tyyliä), joten tätä listaa EI saa karsia.
 pub const TYYLIT: &[(&str, &str)] = &[
-    ("ddcolor_suomi_technicolor", "DDColor Suomi – Technicolor (saturated 1950s feature film)"),
-    ("ddcolor_suomi_eastmancolor", "DDColor Suomi – Eastmancolor (1960s–70s film stock)"),
-    ("ddcolor_suomi_kodachrome", "DDColor Suomi – Kodachrome (bright, crisp amateur film)"),
-    ("ddcolor_suomi_moderni", "DDColor Suomi – modern (21st-century colours)"),
+    ("ddcolor_suomi_technicolor", "DDColor Suomi - Technicolor (saturated 1950s feature film)"),
+    ("ddcolor_suomi_eastmancolor", "DDColor Suomi - Eastmancolor (1960s-70s film stock)"),
+    ("ddcolor_suomi_kodachrome", "DDColor Suomi - Kodachrome (bright, crisp amateur film)"),
+    ("ddcolor_suomi_moderni", "DDColor Suomi - modern (21st-century colours)"),
 ];
+/// Käyttöliittymässä näytettävät tyylit (heikommatlaatuiset piilotettu).
+const NAKYVAT_TYYLIT: &[&str] = &["ddcolor_suomi_technicolor", "ddcolor_suomi_moderni"];
 const TYYLEJA: usize = TYYLIT.len() + 1;
 
 /// (mallitiedoston nimi, tyyli-indeksi; 0 = automaattinen)
@@ -69,16 +81,21 @@ pub fn valittavat() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = MALLIT.iter().map(|m| m.nimi).collect();
     if on_ladattu(TYYLIPOHJA) {
         let i = v.iter().position(|m| *m == TYYLIPOHJA).map_or(v.len(), |i| i + 1);
-        v.splice(i..i, TYYLIT.iter().map(|(n, _)| *n));
+        v.splice(i..i, NAKYVAT_TYYLIT.iter().copied());
     }
     v
+}
+
+/// Käyttöliittymässä ja `models`-komennossa näytettävät tyylit (indeksit säilyvät TYYLIT-listassa).
+pub fn nakyvät_tyyllit() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TYYLIT.iter().copied().filter(|(n, _)| NAKYVAT_TYYLIT.contains(n))
 }
 
 pub fn ddcolor_mallit() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = MALLIT.iter().filter(|m| m.tyyppi == Tyyppi::DDColor).map(|m| m.nimi).collect();
     if on_ladattu(TYYLIPOHJA) {
         let i = v.iter().position(|m| *m == TYYLIPOHJA).map_or(v.len(), |i| i + 1);
-        v.splice(i..i, TYYLIT.iter().map(|(n, _)| *n));
+        v.splice(i..i, NAKYVAT_TYYLIT.iter().copied());
     }
     v
 }
@@ -159,13 +176,29 @@ fn ymparisto() -> Result<&'static ort::environment::Environment> {
         .map_err(|e| anyhow!("ONNX Runtime does not start: {e}"))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ajat {
+    pub syote: Duration,
+    pub inferenssi: Duration,
+    pub tulos: Duration,
+}
+
+impl Ajat {
+    pub fn lisaa(&mut self, muut: Ajat) {
+        self.syote += muut.syote;
+        self.inferenssi += muut.inferenssi;
+        self.tulos += muut.tulos;
+    }
+}
+
 pub struct Malli {
     istunto: Session,
     koko: (usize, usize),
     era: usize,
     pub laite: String,
-    /// filmityyli, jos malli ottaa sen syötteenä
-    tyyli: Option<usize>,
+    /// ottaako malli filmityylin toisena syötteenä
+    tyylit: bool,
+    tyyppi: Tyyppi,
 }
 
 pub(crate) fn luo_istunto(polku: &PathBuf, gpu: bool) -> Result<Session> {
@@ -204,25 +237,43 @@ impl Malli {
         };
         let koko = if muoto.len() == 4 && muoto[2] > 0 && muoto[3] > 0 { (muoto[3] as usize, muoto[2] as usize) } else { (512, 512) };
         let era = if muoto.first().copied().unwrap_or(-1) > 0 { muoto[0] as usize } else if kaytossa == "CPU" { 1 } else { 4 };
-        let pyydetty = jaa(nimi).1;
-        let tyyli = (istunto.inputs().len() >= 2).then_some(pyydetty);
-        if tyyli.is_none() && pyydetty > 0 {
-            crate::loki(&format!("{nimi}: the installed {TYYLIPOHJA} does not support film styles (old version) – using automatic."));
-        }
-        Ok(Malli { istunto, koko, era, laite: kaytossa.to_string(), tyyli })
+        let tyylit = istunto.inputs().len() >= 2;
+        let tyyppi = tieto(nimi).expect("model was checked above").tyyppi;
+        Ok(Malli { istunto, koko, era, laite: kaytossa.to_string(), tyylit, tyyppi })
     }
 
-    /// Kuvat (BGR) -> a/b-kentät samassa koossa.
-    pub fn ab(&mut self, kuvat: &[&Bgr]) -> Result<Vec<Kentta>> {
+    /// Kuvat (BGR) -> a/b-kentät samassa koossa; `tyyli` = filmityylin indeksi (0 = automaattinen).
+    fn ab(&mut self, kuvat: &[&Bgr], tyyli: usize) -> Result<Vec<Kentta>> {
+        self.ab_sisainen(kuvat, tyyli, false).map(|(tulos, _)| tulos)
+    }
+
+    fn ab_mitattuna(&mut self, kuvat: &[&Bgr], tyyli: usize) -> Result<(Vec<Kentta>, Ajat)> {
+        self.ab_sisainen(kuvat, tyyli, true)
+    }
+
+    fn ab_sisainen(&mut self, kuvat: &[&Bgr], tyyli: usize, mitattu: bool) -> Result<(Vec<Kentta>, Ajat)> {
         let mut tulos = Vec::with_capacity(kuvat.len());
+        let mut ajat = Ajat::default();
         let (sw, sh) = self.koko;
         for era in kuvat.chunks(self.era.max(1)) {
+            let vaihe = mitattu.then(Instant::now);
             let mut syote = Vec::with_capacity(era.len() * 3 * sw * sh);
             for k in era {
-                syote.extend(harmaa_rgb_tasot(&l_kanava(k).koon(sw, sh)));
+                let l = l_kanava(k).koon(sw, sh);
+                if self.tyyppi == Tyyppi::Kebabkenraali {
+                    for _ in 0..3 {
+                        syote.extend(l.data.iter().map(|arvo| arvo / 50.0 - 1.0));
+                    }
+                } else {
+                    syote.extend(harmaa_rgb_tasot(&l));
+                }
             }
             let x = Tensor::from_array(([era.len(), 3, sh, sw], syote))?;
-            let ulos = match self.tyyli {
+            if let Some(vaihe) = vaihe {
+                ajat.syote += vaihe.elapsed();
+            }
+            let vaihe = mitattu.then(Instant::now);
+            let ulos = match self.tyylit_kaytossa(tyyli) {
                 Some(s) => {
                     let mut yksi = vec![0f32; era.len() * TYYLEJA];
                     for j in 0..era.len() {
@@ -233,41 +284,79 @@ impl Malli {
                 }
                 None => self.istunto.run(ort::inputs![x])?,
             };
+            if let Some(vaihe) = vaihe {
+                ajat.inferenssi += vaihe.elapsed();
+            }
+            let vaihe = mitattu.then(Instant::now);
             let (muoto, arvot) = ulos[0].try_extract_tensor::<f32>()?;
             let kanavia = muoto[1] as usize;
             let (oh, ow) = (muoto[2] as usize, muoto[3] as usize);
             let n = oh * ow;
             for (j, k) in era.iter().enumerate() {
                 let alku = j * kanavia * n;
+                let skaala = if self.tyyppi == Tyyppi::Kebabkenraali { 127.0 } else { 1.0 };
                 let ab = Kentta {
-                    x: Taso { w: ow, h: oh, data: arvot[alku..alku + n].to_vec() },
-                    y: Taso { w: ow, h: oh, data: arvot[alku + n..alku + 2 * n].to_vec() },
+                    x: Taso { w: ow, h: oh, data: arvot[alku..alku + n].iter().map(|v| v * skaala).collect() },
+                    y: Taso { w: ow, h: oh, data: arvot[alku + n..alku + 2 * n].iter().map(|v| v * skaala).collect() },
                 };
                 tulos.push(ab.koon(k.w, k.h));
             }
+            if let Some(vaihe) = vaihe {
+                ajat.tulos += vaihe.elapsed();
+            }
         }
-        Ok(tulos)
+        Ok((tulos, ajat))
+    }
+
+    fn tyylit_kaytossa(&self, tyyli: usize) -> Option<usize> {
+        self.tyylit.then_some(tyyli)
     }
 }
 
-type Jaettu = Arc<Mutex<Malli>>;
+/// Ladattu malli ja valittu filmityyli. Tyylit jakavat saman istunnon (sama mallitiedosto), joten esim.
+/// päämalli ja täyttömalli tai mallivertailun viisi tyyliä vievät näytönohjaimelta muistia vain kerran.
+#[derive(Clone)]
+pub struct Jaettu {
+    malli: Arc<Mutex<Malli>>,
+    tyyli: usize,
+}
 
-fn valimuisti() -> &'static Mutex<HashMap<(String, String), Jaettu>> {
-    static V: OnceLock<Mutex<HashMap<(String, String), Jaettu>>> = OnceLock::new();
+impl Jaettu {
+    pub fn ab(&self, kuvat: &[&Bgr]) -> Result<Vec<Kentta>> {
+        self.malli.lock().unwrap().ab(kuvat, self.tyyli)
+    }
+
+    pub fn ab_mitattuna(&self, kuvat: &[&Bgr]) -> Result<(Vec<Kentta>, Ajat)> {
+        self.malli.lock().unwrap().ab_mitattuna(kuvat, self.tyyli)
+    }
+}
+
+fn valimuisti() -> &'static Mutex<HashMap<(String, String), Arc<Mutex<Malli>>>> {
+    static V: OnceLock<Mutex<HashMap<(String, String), Arc<Mutex<Malli>>>>> = OnceLock::new();
     V.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Ladattu malli välimuistista (yksi istunto kutakin mallia ja laitetta kohden).
+/// Ladattu malli välimuistista (yksi istunto kutakin mallitiedostoa ja laitetta kohden).
+/// Tyylit jakavat saman istunnon: tyyli annetaan erillisenä syötteenä jokaisella ajolla,
+/// joten jaettu istunto on turvallinen ja säästää näytönohjaimen muistia.
 pub fn hae(nimi: &str, laite: &str) -> Result<Jaettu> {
-    let avain = (nimi.to_string(), laite.to_string());
-    if let Some(m) = valimuisti().lock().unwrap().get(&avain) {
-        return Ok(m.clone());
+    let (pohja, tyyli) = jaa(nimi);
+    let avain = (pohja.to_string(), laite.to_string());
+    let valmis = valimuisti().lock().unwrap().get(&avain).cloned();
+    let malli = match valmis {
+        Some(m) => m,
+        None => {
+            crate::loki(&format!("Loading model {pohja}…"));
+            let m = Arc::new(Mutex::new(Malli::lataa(pohja, laite)?));
+            crate::loki(&format!("{pohja}: {}", m.lock().unwrap().laite));
+            valimuisti().lock().unwrap().insert(avain, m.clone());
+            m
+        }
+    };
+    if tyyli > 0 && !malli.lock().unwrap().tyylit {
+        crate::loki(&format!("{nimi}: the installed {TYYLIPOHJA} does not support film styles (old version) – using automatic."));
     }
-    crate::loki(&format!("Loading model {nimi}…"));
-    let m = Arc::new(Mutex::new(Malli::lataa(nimi, laite)?));
-    crate::loki(&format!("{nimi}: {}", m.lock().unwrap().laite));
-    valimuisti().lock().unwrap().insert(avain, m.clone());
-    Ok(m)
+    Ok(Jaettu { malli, tyyli })
 }
 
 /// Vapauttaa ladatut mallit (näytönohjaimen muisti), esim. ennen näkömallin ajoa.

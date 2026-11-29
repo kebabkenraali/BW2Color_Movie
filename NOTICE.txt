@@ -1,0 +1,27 @@
+BW2Color Movie / Väritä — NOTICE
+================================
+
+This product includes software and models from the following projects:
+
+* DDColor — https://github.com/piddnad/DDColor
+  Apache License 2.0. Copyright (c) the DDColor authors.
+  The fine-tuned colorization models are derivative works of the ModelScope
+  and paper DDColor weights; see each model folder's MALLILISENSSI.txt and
+  the TRAINING_DATA.txt / KOULUTUSAINEISTO.txt source lists.
+
+* ONNX Runtime — https://github.com/microsoft/onnxruntime (MIT)
+* ort / pyke — https://github.com/pyke99/ort (MIT OR Apache-2.0)
+* DirectML — https://www.nuget.org/packages/Microsoft.AI.DirectML
+* DINOv2 (facebookresearch/dinov2) — Apache-2.0, (c) Meta Platforms, Inc.
+* Real-ESRGAN (xinntao/Real-ESRGAN) — BSD-3-Clause
+* egui / epaint default fonts — (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
+
+The full component inventory is in LISENSSIT.txt (Finnish) and LICENSES.txt
+(English). Copyright (c) 2026 kebabkenraali and the BW2Color Movie contributors.
+
+Licence change: the application's own code was relicensed from MIT to
+Apache-2.0 on 2026-11-29. Third-party components retain their original
+licences. This NOTICE is provided for informational purposes and does not
+modify the Apache-2.0 licence.
+
+Third-party components are listed in LISENSSIT.txt/LICENCES.txt. Contributors: kebabkenraali, Claude (Anthropic AI) and the OpenCode AI assistant (Hy4 flash Free).
